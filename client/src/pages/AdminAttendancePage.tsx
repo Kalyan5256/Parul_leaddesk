@@ -8,6 +8,7 @@ import {
 } from '../types/attendance';
 import { AttendanceCorrectionModal } from '../components/attendance/AttendanceCorrectionModal';
 import { DeviceRevocationModal } from '../components/attendance/DeviceRevocationModal';
+import { Badge } from '../components/ui/Badge';
 import {
   Calendar,
   Laptop,
@@ -37,6 +38,17 @@ export const AdminAttendancePage: React.FC = () => {
     return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
   });
   const [dailyRecords, setDailyRecords] = useState<AttendanceRecord[]>([]);
+  const [breakSummary, setBreakSummary] = useState<
+    Record<
+      string,
+      {
+        break_minutes: number;
+        break_exceeded: boolean;
+        is_half_day: boolean;
+        half_day_reason: 'late_login' | 'early_logout' | 'both' | null;
+      }
+    >
+  >({});
   const [missingCheckouts, setMissingCheckouts] = useState<AttendanceRecord[]>([]);
   const [showMissingOnly, setShowMissingOnly] = useState<boolean>(false);
   const [dailySearch, setDailySearch] = useState<string>('');
@@ -74,9 +86,18 @@ export const AdminAttendancePage: React.FC = () => {
   const loadDailyData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [dailyRes, missingRes] = await Promise.all([
+      const [dailyRes, missingRes, breaksRes] = await Promise.all([
         api.get('/attendance/admin/daily', { date: selectedDate }),
         api.get('/attendance/admin/missing-checkouts'),
+        api
+          .get<{ date: string; limit_minutes: number; records: any[] }>(
+            '/attendance/admin/breaks',
+            { date: selectedDate }
+          )
+          .catch((err) => {
+            console.warn('Error loading break summary:', err);
+            return null;
+          }),
       ]);
 
       if (dailyRes.success && Array.isArray(dailyRes.data)) {
@@ -84,6 +105,26 @@ export const AdminAttendancePage: React.FC = () => {
       }
       if (missingRes.success && Array.isArray(missingRes.data)) {
         setMissingCheckouts(missingRes.data);
+      }
+      if (breaksRes && breaksRes.success && breaksRes.data?.records) {
+        const map: Record<
+          string,
+          {
+            break_minutes: number;
+            break_exceeded: boolean;
+            is_half_day: boolean;
+            half_day_reason: 'late_login' | 'early_logout' | 'both' | null;
+          }
+        > = {};
+        for (const r of breaksRes.data.records) {
+          map[r.attendance_id] = {
+            break_minutes: r.break_minutes,
+            break_exceeded: r.break_exceeded,
+            is_half_day: r.is_half_day,
+            half_day_reason: r.half_day_reason,
+          };
+        }
+        setBreakSummary(map);
       }
     } catch (e) {
       console.warn('Error loading daily attendance:', e);
@@ -390,6 +431,8 @@ export const AdminAttendancePage: React.FC = () => {
                     <th className="py-3 px-4">Date</th>
                     <th className="py-3 px-4">Check In</th>
                     <th className="py-3 px-4">Check Out</th>
+                    <th className="py-3 px-4">Break Used</th>
+                    <th className="py-3 px-4">Half Day</th>
                     <th className="py-3 px-4">Duration</th>
                     <th className="py-3 px-4">Workstation</th>
                     <th className="py-3 px-4">Status</th>
@@ -400,12 +443,20 @@ export const AdminAttendancePage: React.FC = () => {
                 <tbody className="divide-y divide-white/5">
                   {displayedDailyRecords.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-12 text-center text-xs text-slate-400">
+                      <td colSpan={11} className="py-12 text-center text-xs text-slate-400">
                         No attendance records found for this criteria.
                       </td>
                     </tr>
                   ) : (
-                    displayedDailyRecords.map((r) => (
+                    displayedDailyRecords.map((r) => {
+                      const bs = breakSummary[r.id];
+                      const bm = bs?.break_minutes ?? r.break_minutes ?? 0;
+                      const exceeded = bs?.break_exceeded ?? r.break_exceeded ?? false;
+                      const oldHalfDay = r.status === 'half_day';
+                      const newHalfDay = bs?.is_half_day === true || r.is_half_day === true;
+                      const reason = bs?.half_day_reason ?? r.half_day_reason ?? null;
+
+                      return (
                       <tr key={r.id} className="hover:bg-white/5 transition-colors">
                         <td className="py-3 px-4 font-bold text-white">
                           {r.employee_name || 'Staff'}
@@ -422,6 +473,63 @@ export const AdminAttendancePage: React.FC = () => {
                               <AlertTriangle className="w-3 h-3" />
                               <span>Missing</span>
                             </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono">
+                          {bm === 0 ? (
+                            <span className="text-slate-500 text-xs">—</span>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={
+                                  exceeded
+                                    ? 'text-rose-500 font-semibold'
+                                    : 'text-slate-300'
+                                }
+                                title={exceeded ? 'Exceeded 60-min daily break limit' : undefined}
+                              >
+                                {bm} min
+                              </span>
+                              {exceeded && (
+                                <Badge variant="danger" size="sm">
+                                  &gt;60m
+                                </Badge>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          {oldHalfDay || newHalfDay ? (
+                            <div className="flex flex-col gap-1 items-start">
+                              <Badge variant="warning" size="sm">
+                                Half Day
+                              </Badge>
+                              {reason === 'late_login' && (
+                                <span className="text-[10px] text-slate-400 leading-none">
+                                  Late Login
+                                </span>
+                              )}
+                              {reason === 'early_logout' && (
+                                <span className="text-[10px] text-slate-400 leading-none">
+                                  Early Logout
+                                </span>
+                              )}
+                              {reason === 'both' && (
+                                <span className="text-[10px] text-slate-400 leading-none">
+                                  Late + Early
+                                </span>
+                              )}
+                              {!reason && oldHalfDay && (
+                                <span
+                                  className="text-[10px] text-slate-500 leading-none"
+                                  title="Recorded before the new half-day rule"
+                                >
+                                  (legacy)
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-500 text-xs">—</span>
                           )}
                         </td>
                         <td className="py-3 px-4 font-mono font-bold text-slate-100">
@@ -474,7 +582,8 @@ export const AdminAttendancePage: React.FC = () => {
                           </button>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>

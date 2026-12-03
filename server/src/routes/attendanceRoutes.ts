@@ -20,6 +20,7 @@ import {
   getAdminAuditLogs,
   getAdminMonthlyReport,
   exportAttendanceReport,
+  adminBreakSummary,
 } from '../controllers/attendanceController.js';
 
 const router = Router();
@@ -107,6 +108,13 @@ router.get(
   '/admin/daily',
   requireRole('manager', 'admin'),
   getAdminDailyAttendance
+);
+
+// Daily break & half-day summary
+router.get(
+  '/admin/breaks',
+  requireRole('admin', 'manager'),
+  adminBreakSummary
 );
 
 // Missing checkouts list

@@ -11,6 +11,7 @@ import followupRoutes from './routes/followupRoutes.js';
 import reportRoutes from './routes/reportRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
+import breakRoutes from './routes/breakRoutes.js';
 import attendanceRoutes from './routes/attendanceRoutes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { authenticate } from './middleware/auth.js';
@@ -84,6 +85,7 @@ app.use('/api/follow-ups', followupRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api/attendance/break', breakRoutes);
 app.use('/api/attendance', attendanceRoutes);
 
 // 404 Handler

@@ -27,6 +27,8 @@ export interface EmployeeDevice {
 
 export type AttendanceStatus = 'present' | 'half_day' | 'absent' | 'leave';
 
+export type HalfDayReason = 'late_login' | 'early_logout' | 'both';
+
 export interface AttendanceRecord {
   id: string;
   employee_id: string;
@@ -44,8 +46,34 @@ export interface AttendanceRecord {
   corrected_by_name?: string | null;
   corrected_at?: string | null;
   notes?: string | null;
+  break_minutes?: number;
+  break_exceeded?: boolean;
+  is_half_day?: boolean;
+  half_day_reason?: HalfDayReason | null;
+  edit_count_login?: number;
+  edit_count_logout?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface AttendanceBreak {
+  id: string;
+  attendance_id: string;
+  start_at: string;
+  end_at: string | null;
+  minutes: number;
+  created_at: string;
+}
+
+export interface AttendanceEditLog {
+  id: string;
+  attendance_id: string;
+  field_changed: 'check_in_time' | 'check_out_time';
+  old_value: string | null;
+  new_value: string | null;
+  changed_by: string | null;
+  outcome: 'applied' | 'blocked';
+  changed_at: string;
 }
 
 export interface AttendanceAuditLog {

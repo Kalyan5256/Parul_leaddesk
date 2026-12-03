@@ -3,6 +3,7 @@ import { ParulLogo } from '../common/ParulLogo';
 import { Avatar } from '../ui/Avatar';
 import { Badge } from '../ui/Badge';
 import { NotificationDropdown } from './NotificationDropdown';
+import { BreakButton } from '../attendance/BreakButton';
 import { useAuth } from '../../context/AuthContext';
 import { LogOut } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -37,6 +38,8 @@ export const Topbar: React.FC<TopbarProps> = ({ title, subtitle }) => {
 
       {/* Right: Actions */}
       <div className="flex items-center gap-3">
+        {(user?.role === 'team_lead' || user?.role === 'admin') && <BreakButton />}
+
         {/* Notifications */}
         <NotificationDropdown />
 

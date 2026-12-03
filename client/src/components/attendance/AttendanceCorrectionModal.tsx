@@ -1,7 +1,25 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Edit3, X, AlertCircle, Loader2, CheckCircle2 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { AttendanceRecord } from '../../types/attendance';
+
+function isoToIstInput(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const ist = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+  return ist.toISOString().slice(0, 16); // "YYYY-MM-DDTHH:mm"
+}
+
+function istInputToIso(value: string): string | null {
+  if (!value) return null;
+  // value is "YYYY-MM-DDTHH:mm" in IST; convert back to UTC ISO.
+  const [datePart, timePart] = value.split('T');
+  const [y, m, d] = datePart.split('-').map(Number);
+  const [hh, mm] = timePart.split(':').map(Number);
+  // IST = UTC+5:30
+  const utcMs = Date.UTC(y, m - 1, d, hh, mm) - 5.5 * 60 * 60 * 1000;
+  return new Date(utcMs).toISOString();
+}
 
 interface AttendanceCorrectionModalProps {
   isOpen: boolean;
@@ -23,11 +41,19 @@ export const AttendanceCorrectionModal: React.FC<AttendanceCorrectionModalProps>
   const [notes, setNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [localLoginLocked, setLocalLoginLocked] = useState<boolean>(false);
+  const [localLogoutLocked, setLocalLogoutLocked] = useState<boolean>(false);
+  const originalCheckInRef = useRef<string | null>(null);
+  const originalCheckOutRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (record) {
-      setCheckInTime(record.check_in_time ? record.check_in_time.substring(0, 19) : '');
-      setCheckOutTime(record.check_out_time ? record.check_out_time.substring(0, 19) : '');
+      originalCheckInRef.current = record.check_in_time || null;
+      originalCheckOutRef.current = record.check_out_time || null;
+      setCheckInTime(isoToIstInput(record.check_in_time));
+      setCheckOutTime(isoToIstInput(record.check_out_time));
+      setLocalLoginLocked((record.edit_count_login ?? 0) >= 1);
+      setLocalLogoutLocked((record.edit_count_logout ?? 0) >= 1);
       setStatus(record.status || 'present');
       setReason('');
       setNotes(record.notes || '');
@@ -48,23 +74,45 @@ export const AttendanceCorrectionModal: React.FC<AttendanceCorrectionModalProps>
     setErrorMsg(null);
 
     try {
-      const res = await api.post('/attendance/admin/correct', {
+      const payload: Record<string, any> = {
         recordId: record.id,
-        check_in_time: checkInTime ? new Date(checkInTime).toISOString() : record.check_in_time,
-        check_out_time: checkOutTime ? new Date(checkOutTime).toISOString() : null,
         status,
         notes,
         reason: reason.trim(),
-      });
+      };
+      if (checkInTime !== isoToIstInput(originalCheckInRef.current)) {
+        payload.check_in_time = istInputToIso(checkInTime);
+      }
+      if (checkOutTime !== isoToIstInput(originalCheckOutRef.current)) {
+        payload.check_out_time = istInputToIso(checkOutTime);
+      }
+
+      const res = await api.post('/attendance/admin/correct', payload);
 
       if (!res.success) {
         throw new Error(res.message || 'Correction failed');
       }
 
+      if (payload.check_in_time !== undefined) setLocalLoginLocked(true);
+      if (payload.check_out_time !== undefined) setLocalLogoutLocked(true);
+
       onSuccess();
       onClose();
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to apply administrative correction');
+      if (err?.code === 'EDIT_LOCKED' || err?.response?.code === 'EDIT_LOCKED') {
+        const field = err?.field ?? err?.response?.field;
+        const friendly =
+          field === 'check_in_time'
+            ? 'Login time is locked — it can only be corrected once.'
+            : field === 'check_out_time'
+            ? 'Logout time is locked — it can only be corrected once.'
+            : 'This field is locked. Only one correction is allowed per field.';
+        setErrorMsg(friendly);
+        setLocalLoginLocked(field === 'check_in_time' || localLoginLocked);
+        setLocalLogoutLocked(field === 'check_out_time' || localLogoutLocked);
+      } else {
+        setErrorMsg(err?.message || 'Correction failed');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -103,6 +151,14 @@ export const AttendanceCorrectionModal: React.FC<AttendanceCorrectionModalProps>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <div>
+              {localLoginLocked && (
+                <div className="mb-2 flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-2.5 py-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                  <span>
+                    Login time was already edited once. This field is now locked and cannot be changed again.
+                  </span>
+                </div>
+              )}
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-1">
                 Check In Time
               </label>
@@ -110,12 +166,22 @@ export const AttendanceCorrectionModal: React.FC<AttendanceCorrectionModalProps>
                 type="datetime-local"
                 value={checkInTime}
                 onChange={(e) => setCheckInTime(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/15 text-white text-xs font-mono focus:outline-none focus:border-pu-gold"
-                disabled={isSubmitting}
+                className={`w-full px-3 py-2 rounded-xl bg-black/40 border border-white/15 text-white text-xs font-mono focus:outline-none focus:border-pu-gold ${
+                  localLoginLocked ? 'opacity-50 cursor-not-allowed' : ''
+                }`}
+                disabled={isSubmitting || localLoginLocked}
               />
             </div>
 
             <div>
+              {localLogoutLocked && (
+                <div className="mb-2 flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-2.5 py-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                  <span>
+                    Logout time was already edited once. This field is now locked and cannot be changed again.
+                  </span>
+                </div>
+              )}
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-1">
                 Check Out Time
               </label>
@@ -123,8 +189,10 @@ export const AttendanceCorrectionModal: React.FC<AttendanceCorrectionModalProps>
                 type="datetime-local"
                 value={checkOutTime}
                 onChange={(e) => setCheckOutTime(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/15 text-white text-xs font-mono focus:outline-none focus:border-pu-gold"
-                disabled={isSubmitting}
+                className={`w-full px-3 py-2 rounded-xl bg-black/40 border border-white/15 text-white text-xs font-mono focus:outline-none focus:border-pu-gold ${
+                  localLogoutLocked ? 'opacity-50 cursor-not-allowed' : ''
+                }`}
+                disabled={isSubmitting || localLogoutLocked}
               />
             </div>
           </div>

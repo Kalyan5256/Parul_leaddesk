@@ -539,9 +539,98 @@ export const correctAttendanceRecord = async (
       return;
     }
 
+    const existing = dbStore.getAttendanceRecordById(recordId);
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        code: 'RECORD_NOT_FOUND',
+        message: 'Attendance record not found',
+      });
+      return;
+    }
+
+    const existingLogin = existing.check_in_time ?? null;
+    const existingLogout = existing.check_out_time ?? null;
+
+    // Only treat as "changed" if the field was explicitly sent AND differs.
+    const loginChanged =
+      check_in_time !== undefined && String(existingLogin) !== String(check_in_time ?? null);
+    const logoutChanged =
+      check_out_time !== undefined && String(existingLogout) !== String(check_out_time ?? null);
+
+    const loginEdits = existing.edit_count_login ?? 0;
+    const logoutEdits = existing.edit_count_logout ?? 0;
+
+    if (loginChanged && loginEdits >= 1) {
+      await dbStore.logAttendanceEdit({
+        attendance_id: existing.id,
+        field_changed: 'check_in_time',
+        old_value: existingLogin,
+        new_value: check_in_time ?? null,
+        changed_by: adminId,
+        outcome: 'blocked',
+      });
+      res.status(403).json({
+        success: false,
+        code: 'EDIT_LOCKED',
+        message: 'check_in_time was already edited once and is now locked',
+        field: 'check_in_time',
+      });
+      return;
+    }
+    if (logoutChanged && logoutEdits >= 1) {
+      await dbStore.logAttendanceEdit({
+        attendance_id: existing.id,
+        field_changed: 'check_out_time',
+        old_value: existingLogout,
+        new_value: check_out_time ?? null,
+        changed_by: adminId,
+        outcome: 'blocked',
+      });
+      res.status(403).json({
+        success: false,
+        code: 'EDIT_LOCKED',
+        message: 'check_out_time was already edited once and is now locked',
+        field: 'check_out_time',
+      });
+      return;
+    }
+
+    if (loginChanged) {
+      await dbStore.logAttendanceEdit({
+        attendance_id: existing.id,
+        field_changed: 'check_in_time',
+        old_value: existingLogin,
+        new_value: check_in_time ?? null,
+        changed_by: adminId,
+        outcome: 'applied',
+      });
+    }
+    if (logoutChanged) {
+      await dbStore.logAttendanceEdit({
+        attendance_id: existing.id,
+        field_changed: 'check_out_time',
+        old_value: existingLogout,
+        new_value: check_out_time ?? null,
+        changed_by: adminId,
+        outcome: 'applied',
+      });
+    }
+
+    const editPatch: { edit_count_login?: number; edit_count_logout?: number } = {};
+    if (loginChanged) editPatch.edit_count_login = loginEdits + 1;
+    if (logoutChanged) editPatch.edit_count_logout = logoutEdits + 1;
+
     const updated = await dbStore.correctAttendanceRecord(
       recordId,
-      { check_in_time, check_out_time, status, total_minutes, notes },
+      {
+        check_in_time,
+        check_out_time,
+        status,
+        total_minutes,
+        notes,
+        ...editPatch,
+      },
       adminId,
       reason
     );
@@ -855,6 +944,81 @@ export const exportAttendanceReport = async (
       success: false,
       message: error.message || 'Export failed',
       code: 'EXPORT_FAILED',
+    });
+  }
+};
+
+/**
+ * Administrator / Manager: Break & Half-Day daily summary for admin table.
+ */
+export const adminBreakSummary = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    if (!req.profile) {
+      res.status(401).json({
+        success: false,
+        code: 'UNAUTHENTICATED',
+        message: 'Authentication required',
+      });
+      return;
+    }
+
+    const rawDate = req.query.date as string | undefined;
+    const date = rawDate ? rawDate.trim() : getKolkataDateString();
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_DATE',
+        message: 'Date must be in YYYY-MM-DD format',
+      });
+      return;
+    }
+
+    const [y, m, d] = date.split('-').map(Number);
+    const parsed = new Date(Date.UTC(y, m - 1, d));
+    if (
+      parsed.getUTCFullYear() !== y ||
+      parsed.getUTCMonth() + 1 !== m ||
+      parsed.getUTCDate() !== d
+    ) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_DATE',
+        message: 'Invalid calendar date',
+      });
+      return;
+    }
+
+    const dailyRecords = await dbStore.getDailyAttendance(date);
+
+    const records = dailyRecords.map((r) => ({
+      attendance_id: r.id,
+      employee_id: r.employee_id,
+      employee_name: r.employee_name || 'Staff',
+      break_minutes: r.break_minutes ?? 0,
+      break_exceeded: r.break_exceeded ?? false,
+      is_half_day: r.is_half_day ?? false,
+      half_day_reason: r.half_day_reason ?? null,
+      status: r.status,
+    }));
+
+    res.status(200).json({
+      success: true,
+      data: {
+        date,
+        limit_minutes: 60,
+        records,
+      },
+    });
+  } catch (error: any) {
+    console.error('adminBreakSummary error:', error);
+    res.status(500).json({
+      success: false,
+      code: 'ADMIN_BREAK_SUMMARY_FAILED',
+      message: error?.message || 'Failed to fetch admin break summary',
     });
   }
 };

@@ -18,6 +18,7 @@ import {
   MonthlyEmployeeSummary,
   DeviceStatus,
 } from '../types/index.js';
+import { AttendanceBreak, AttendanceEditLog } from '../types/attendance.js';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { supabaseAdmin, isSupabaseConfigured } from '../lib/supabase.js';
@@ -28,6 +29,30 @@ import {
   formatMinutesToHours,
 } from '../utils/timezone.js';
 import { computeKeyFingerprint } from '../utils/cryptoVerification.js';
+
+/**
+ * Compute half-day flags from IST check-in / check-out times.
+ * Rule (production):
+ *   - Late login  : check-in > 10:15 IST
+ *   - Early logout: check-out < 17:30 IST
+ *   - is_half_day = late_login OR early_logout
+ *   - half_day_reason: 'late_login' | 'early_logout' | 'both' | null
+ */
+function computeHalfDay(
+  checkInIso: string,
+  checkOutIso: string
+): { is_half_day: boolean; half_day_reason: 'late_login' | 'early_logout' | 'both' | null } {
+  const ciHHMM = getKolkataTimeString(new Date(checkInIso)).slice(0, 5);
+  const coHHMM = getKolkataTimeString(new Date(checkOutIso)).slice(0, 5);
+  const late_login = ciHHMM > '10:15';
+  const early_logout = coHHMM < '17:30';
+  if (late_login && early_logout) {
+    return { is_half_day: true, half_day_reason: 'both' };
+  }
+  if (late_login) return { is_half_day: true, half_day_reason: 'late_login' };
+  if (early_logout) return { is_half_day: true, half_day_reason: 'early_logout' };
+  return { is_half_day: false, half_day_reason: null };
+}
 
 interface StoredUser extends UserProfile {
   password_hash: string;
@@ -51,6 +76,8 @@ class DatabaseStore {
   private pushSubscriptions: PushSubscriptionRecord[] = [];
   private devices: EmployeeDevice[] = [];
   private attendanceRecords: AttendanceRecord[] = [];
+  private attendanceBreaks: AttendanceBreak[] = [];
+  private attendanceEditLog: AttendanceEditLog[] = [];
   private attendanceAuditLogs: AttendanceAuditLog[] = [];
   private attendanceChallenges: AttendanceChallenge[] = [];
   private initialized = false;
@@ -72,6 +99,8 @@ class DatabaseStore {
     this.pushSubscriptions = [];
     this.devices = [];
     this.attendanceRecords = [];
+    this.attendanceBreaks = [];
+    this.attendanceEditLog = [];
     this.attendanceAuditLogs = [];
     this.attendanceChallenges = [];
     if (isSupabaseConfigured && supabaseAdmin) {
@@ -177,6 +206,7 @@ class DatabaseStore {
 
       // Sync Attendance Records
       try {
+        // 006 columns (break_minutes, is_half_day, edit_count_*, etc.) arrive via select('*')
         const { data: atts, error: aErr } = await supabaseAdmin
           .from('attendance_records')
           .select('*')
@@ -192,6 +222,34 @@ class DatabaseStore {
         }
       } catch (attErr: any) {
         // Table may be newly migrated
+      }
+
+      // Sync Attendance Breaks
+      try {
+        const { data: breaks, error: breaksErr } = await supabaseAdmin
+          .from('attendance_breaks')
+          .select('*');
+        if (!breaksErr && breaks) {
+          this.attendanceBreaks = breaks;
+        } else if (breaksErr) {
+          console.warn('[store] attendance_breaks sync failed:', breaksErr.message);
+        }
+      } catch (breaksSyncErr: any) {
+        console.warn('[store] attendance_breaks sync failed:', breaksSyncErr?.message || breaksSyncErr);
+      }
+
+      // Sync Attendance Edit Log
+      try {
+        const { data: editLogs, error: editLogErr } = await supabaseAdmin
+          .from('attendance_edit_log')
+          .select('*');
+        if (!editLogErr && editLogs) {
+          this.attendanceEditLog = editLogs;
+        } else if (editLogErr) {
+          console.warn('[store] attendance_edit_log sync failed:', editLogErr.message);
+        }
+      } catch (editLogSyncErr: any) {
+        console.warn('[store] attendance_edit_log sync failed:', editLogSyncErr?.message || editLogSyncErr);
       }
 
       // Sync Attendance Audit Logs
@@ -2422,14 +2480,16 @@ class DatabaseStore {
     const checkOutMs = new Date(now).getTime();
     const totalMinutes = Math.max(0, Math.round((checkOutMs - checkInMs) / 60000));
 
+    const hd = computeHalfDay(record.check_in_time, now);
     record.check_out_time = now;
     record.total_minutes = totalMinutes;
+    record.is_half_day = hd.is_half_day;
+    record.half_day_reason = hd.half_day_reason;
     if (status) {
       record.status = status;
     } else {
-      // Automatically determine half day vs full day based on duration:
-      // Less than 5 hours (300 minutes) = half_day; 5 hours or more = present (full day)
-      record.status = totalMinutes < 300 ? 'half_day' : 'present';
+      // 006: half-day derived from 10:15 / 17:30 IST thresholds, not total minutes.
+      record.status = hd.is_half_day ? 'half_day' : 'present';
     }
     record.updated_at = now;
     if (notes) {
@@ -2444,6 +2504,8 @@ class DatabaseStore {
             check_out_time: now,
             total_minutes: totalMinutes,
             status: record.status,
+            is_half_day: record.is_half_day,
+            half_day_reason: record.half_day_reason,
             notes: record.notes,
             updated_at: now,
           })
@@ -2613,6 +2675,10 @@ class DatabaseStore {
       .sort((a, b) => b.attendance_date.localeCompare(a.attendance_date));
   }
 
+  getAttendanceRecordById(recordId: string): AttendanceRecord | null {
+    return this.attendanceRecords.find((r) => r.id === recordId) ?? null;
+  }
+
   async correctAttendanceRecord(
     recordId: string,
     data: {
@@ -2621,6 +2687,8 @@ class DatabaseStore {
       status?: any;
       total_minutes?: number;
       notes?: string;
+      edit_count_login?: number;
+      edit_count_logout?: number;
     },
     adminId: string,
     reason: string
@@ -2661,6 +2729,8 @@ class DatabaseStore {
     if (data.check_out_time !== undefined) record.check_out_time = data.check_out_time;
     if (data.status !== undefined) record.status = data.status;
     if (data.notes !== undefined) record.notes = data.notes;
+    if (data.edit_count_login !== undefined) record.edit_count_login = data.edit_count_login;
+    if (data.edit_count_logout !== undefined) record.edit_count_logout = data.edit_count_logout;
 
     if (data.total_minutes !== undefined) {
       record.total_minutes = data.total_minutes;
@@ -2678,20 +2748,28 @@ class DatabaseStore {
 
     if (supabaseAdmin) {
       try {
+        const updatePayload: Record<string, any> = {
+          check_in_time: record.check_in_time,
+          check_out_time: record.check_out_time,
+          status: record.status,
+          total_minutes: record.total_minutes,
+          notes: record.notes,
+          is_corrected: true,
+          correction_reason: record.correction_reason,
+          corrected_by: adminId,
+          corrected_at: now,
+          updated_at: now,
+        };
+        if (data.edit_count_login !== undefined) {
+          updatePayload.edit_count_login = data.edit_count_login;
+        }
+        if (data.edit_count_logout !== undefined) {
+          updatePayload.edit_count_logout = data.edit_count_logout;
+        }
+
         await supabaseAdmin
           .from('attendance_records')
-          .update({
-            check_in_time: record.check_in_time,
-            check_out_time: record.check_out_time,
-            status: record.status,
-            total_minutes: record.total_minutes,
-            notes: record.notes,
-            is_corrected: true,
-            correction_reason: record.correction_reason,
-            corrected_by: adminId,
-            corrected_at: now,
-            updated_at: now,
-          })
+          .update(updatePayload)
           .eq('id', recordId);
       } catch (err: any) {
         console.warn('Supabase correctAttendanceRecord warning:', err.message);
@@ -2909,6 +2987,131 @@ class DatabaseStore {
       summaries: summaries.sort((a, b) => a.employee_name.localeCompare(b.employee_name)),
       generated_at: new Date().toISOString(),
     };
+  }
+
+  // --- BREAK TRACKING & EDIT LOCK METHODS (006) ---
+
+  getBreaksByAttendance(attendanceId: string): AttendanceBreak[] {
+    return this.attendanceBreaks.filter((b) => b.attendance_id === attendanceId);
+  }
+
+  getOpenBreak(attendanceId: string): AttendanceBreak | null {
+    return (
+      this.attendanceBreaks.find(
+        (b) => b.attendance_id === attendanceId && b.end_at === null
+      ) ?? null
+    );
+  }
+
+  getTotalBreakMinutes(attendanceId: string): number {
+    return this.attendanceBreaks
+      .filter((b) => b.attendance_id === attendanceId)
+      .reduce((sum, b) => sum + (b.minutes || 0), 0);
+  }
+
+  async insertBreak(input: {
+    attendance_id: string;
+    start_at: string;
+  }): Promise<AttendanceBreak | null> {
+    const row: AttendanceBreak = {
+      id: crypto.randomUUID(),
+      attendance_id: input.attendance_id,
+      start_at: input.start_at,
+      end_at: null,
+      minutes: 0,
+      created_at: new Date().toISOString(),
+    };
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin.from('attendance_breaks').insert(row);
+      if (error) {
+        console.error('[store] insertBreak failed:', error.message);
+        return null;
+      }
+    }
+    this.attendanceBreaks.push(row);
+    return row;
+  }
+
+  async closeBreak(
+    breakId: string,
+    end_at: string,
+    minutes: number
+  ): Promise<AttendanceBreak | null> {
+    const idx = this.attendanceBreaks.findIndex((b) => b.id === breakId);
+    if (idx === -1) return null;
+    const patch = { end_at, minutes };
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin
+        .from('attendance_breaks')
+        .update(patch)
+        .eq('id', breakId);
+      if (error) {
+        console.error('[store] closeBreak failed:', error.message);
+        return null;
+      }
+    }
+    this.attendanceBreaks[idx] = { ...this.attendanceBreaks[idx], ...patch };
+    return this.attendanceBreaks[idx];
+  }
+
+  getEditLogByAttendance(attendanceId: string): AttendanceEditLog[] {
+    return this.attendanceEditLog.filter((e) => e.attendance_id === attendanceId);
+  }
+
+  async logAttendanceEdit(input: {
+    attendance_id: string;
+    field_changed: 'check_in_time' | 'check_out_time';
+    old_value: string | null;
+    new_value: string | null;
+    changed_by: string | null;
+    outcome: 'applied' | 'blocked';
+  }): Promise<void> {
+    const row: AttendanceEditLog = {
+      id: crypto.randomUUID(),
+      ...input,
+      changed_at: new Date().toISOString(),
+    };
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin.from('attendance_edit_log').insert(row);
+      if (error) {
+        console.error('[store] logAttendanceEdit failed:', error.message);
+        return;
+      }
+    }
+    this.attendanceEditLog.push(row);
+  }
+
+  async updateAttendanceFields(
+    attendanceId: string,
+    patch: Partial<
+      Pick<
+        AttendanceRecord,
+        | 'check_in_time'
+        | 'check_out_time'
+        | 'status'
+        | 'break_minutes'
+        | 'break_exceeded'
+        | 'is_half_day'
+        | 'half_day_reason'
+        | 'edit_count_login'
+        | 'edit_count_logout'
+      >
+    >
+  ): Promise<AttendanceRecord | null> {
+    const idx = this.attendanceRecords.findIndex((r) => r.id === attendanceId);
+    if (idx === -1) return null;
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin
+        .from('attendance_records')
+        .update(patch)
+        .eq('id', attendanceId);
+      if (error) {
+        console.error('[store] updateAttendanceFields failed:', error.message);
+        return null;
+      }
+    }
+    this.attendanceRecords[idx] = { ...this.attendanceRecords[idx], ...patch };
+    return this.attendanceRecords[idx];
   }
 
 }

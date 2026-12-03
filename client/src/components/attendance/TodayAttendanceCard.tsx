@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { AttendanceRecord, EmployeeDevice } from '../../types/attendance';
 import { DeviceAuthManager } from '../../lib/deviceAuth';
+import { BreakButton } from './BreakButton';
 
 interface TodayAttendanceCardProps {
   employeeId: string;
@@ -358,6 +359,11 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
             </span>
           </div>
         )}
+      </div>
+
+      {/* Daily Break Tracker */}
+      <div className="mt-4 pt-4 border-t border-white/10">
+        <BreakButton key={`${todayRecord?.id || 'none'}-${todayRecord?.check_out_time || 'open'}`} />
       </div>
     </div>
   );
